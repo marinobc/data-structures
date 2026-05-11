@@ -1,0 +1,28 @@
+# --- Java ---
+*.class
+*.jar
+*.war
+*.ear
+
+# --- Build (Maven/Gradle) ---
+target/
+bin/
+build/
+.gradle/
+
+# --- Eclipse ---
+.metadata/
+.recommenders/
+*.tmp
+*.bak
+*.swp
+*~.nib
+local.properties
+.loadpath
+.externalToolBuilders/
+*.launch
+
+# --- Opcional ---
+# .settings/
+# .project
+# .classpath
