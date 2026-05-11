@@ -12,6 +12,40 @@ import java.util.List;
 public class Cliente extends Persona implements Operacion {
     private int idCliente;
 
+    /**
+    * Caché de carnets existentes para evitar consultas redundantes a la base de datos durante verificaciones de duplicados.
+    * Se usa HashSet porque contains() y add() son O(1) en promedio, evitando latencia de red y sobrecarga de BD.
+    */
+    private static java.util.Set<String> carnetsExistentes = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static boolean cacheCargada = false;
+
+    /**
+     * Carga perezosamente la caché de carnets desde la base de datos.
+     * Carga solo carnets activos (no eliminados) para garantizar precisión.
+     * La carga masiva es la operación más intensiva durante la inicialización:
+     * Complejidad Temporal: Promedio O(N), Peor caso O(N) donde N es el número de registros en la base de datos.
+     */
+    private static synchronized void cargarCacheSiEsNecesario() {
+        if (!cacheCargada) {
+            Connection conexion = Conectar.abrirConexion();
+            if (conexion != null) {
+                try {
+                    String query = "SELECT carnet FROM Clientes WHERE borrado = false";
+                    Statement stmt = conexion.createStatement();
+                    ResultSet rs = stmt.executeQuery(query);
+                    while (rs.next()) {
+                        carnetsExistentes.add(rs.getString("carnet"));
+                    }
+                    cacheCargada = true;
+                } catch (SQLException e) {
+                    e.printStackTrace();
+                } finally {
+                    Conectar.cerrarConexion(conexion);
+                }
+            }
+        }
+    }
+
     public Cliente() {
     }
 
@@ -72,16 +106,20 @@ public class Cliente extends Persona implements Operacion {
     }
 
     public int añadir() {
+        // Asegurar que la caché esté cargada antes de verificar
+        cargarCacheSiEsNecesario();
+
+        // Usar caché en memoria para verificar duplicados
+        // La operación más intensiva es la llamada a contains() en el HashSet:
+        // Complejidad Temporal: Promedio O(1), Peor caso O(N) donde N es el número de elementos (solo si ocurren colisiones extremas de hash).
+        if (carnetsExistentes.contains(this.getCarnet())) {
+            return -1;
+        }
+
         Connection conexion = Conectar.abrirConexion();
         
         if (conexion != null) {
             try {
-                // Verificar si el carnet ya existe en la base de datos para clientes
-                if (existeCarnet(this.getCarnet(), conexion)) {
-                    // El carnet ya existe para un cliente, no se puede agregar
-                    return -1;
-                }
-                
                 // Obtener la fecha actual
                 Date fechaActual = new Date(System.currentTimeMillis());
                 
@@ -90,7 +128,7 @@ public class Cliente extends Persona implements Operacion {
                                "VALUES (?, ?, ?, ?)";
                 
                 // Crear una sentencia preparada para la consulta
-                PreparedStatement stmt = conexion.prepareStatement(query);
+                PreparedStatement stmt = conexion.prepareStatement(query, Statement.RETURN_GENERATED_KEYS);
                 
                 // Establecer los parámetros de la consulta
                 stmt.setString(1, this.getNombre());
@@ -102,7 +140,8 @@ public class Cliente extends Persona implements Operacion {
                 int filasAfectadas = stmt.executeUpdate();
                 
                 if (filasAfectadas > 0) {
-                    // La inserción se realizó con éxito
+                    // Actualizar caché con el nuevo identificador después de la inserción exitosa
+                    carnetsExistentes.add(this.getCarnet());
                     return filasAfectadas;
                 }
             } catch (SQLException e) {
@@ -116,21 +155,10 @@ public class Cliente extends Persona implements Operacion {
     }
 
     private boolean existeCarnet(String carnet, Connection conexion) throws SQLException {
-        // Consulta SQL para verificar si el carnet existe en la tabla de clientes
-        String query = "SELECT COUNT(*) FROM Clientes WHERE carnet = ? AND borrado = false";
-        
-        PreparedStatement stmt = conexion.prepareStatement(query);
-        stmt.setString(1, carnet);
-        
-        // Ejecutar la consulta y obtener el resultado
-        ResultSet resultSet = stmt.executeQuery();
-        
-        if (resultSet.next()) {
-            int count = resultSet.getInt(1);
-            return count > 0; // Si count es mayor que 0, el carnet existe en la tabla de clientes
-        }
-        
-        return false;
+        // Este método ahora se omite en añadir() en favor de la caché en memoria,
+        // pero se mantiene para compatibilidad con versiones anteriores si es necesario, usando la caché por rendimiento.
+        cargarCacheSiEsNecesario();
+        return carnetsExistentes.contains(carnet);
     }
 
     @Override
@@ -138,6 +166,16 @@ public class Cliente extends Persona implements Operacion {
         Connection conexion = Conectar.abrirConexion();
         if (conexion != null) {
             try {
+                // Para mantener la caché precisa, debemos encontrar el carnet antes de la eliminación lógica
+                String carnet = null;
+                String selectQuery = "SELECT carnet FROM Clientes WHERE idCliente = ?";
+                PreparedStatement selectStmt = conexion.prepareStatement(selectQuery);
+                selectStmt.setInt(1, idCliente);
+                ResultSet rs = selectStmt.executeQuery();
+                if (rs.next()) {
+                    carnet = rs.getString("carnet");
+                }
+
                 String query = "UPDATE Clientes SET borrado = true WHERE idCliente = ?";
 
                 PreparedStatement stmt = conexion.prepareStatement(query);
@@ -146,7 +184,10 @@ public class Cliente extends Persona implements Operacion {
                 int filasAfectadas = stmt.executeUpdate();
 
                 if (filasAfectadas > 0) {
-                    // La actualización se realizó con éxito, al menos una fila se modificó
+                    // Eliminar identificador de la caché después de la eliminación lógica exitosa
+                    if (carnet != null) {
+                        carnetsExistentes.remove(carnet);
+                    }
                     return true;
                 }
             } catch (SQLException e) {

@@ -12,6 +12,40 @@ public class Empleado extends Persona implements Operacion {
     private Date creacion;
     private String rol;
 
+    /**
+     * Cache for existing usernames (aliases) to avoid redundant database queries during duplicate checks.
+     * HashSet is chosen because contains() and add() provide O(1) average time complexity.
+     */
+    private static java.util.Set<String> usuariosExistentes = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private static boolean cacheCargada = false;
+
+    /**
+     * Lazily populates the username cache from the database.
+     * Loads only active (non-deleted) usernames once to optimize performance.
+     * The initial bulk load is the most intensive operation:
+     * Time Complexity: Average O(N), Worst O(N) where N is the total number of records in the database.
+     */
+    private static synchronized void cargarCacheSiEsNecesario() {
+        if (!cacheCargada) {
+            Connection conexion = Conectar.abrirConexion();
+            if (conexion != null) {
+                try {
+                    String query = "SELECT alias FROM Empleados WHERE borrado = false";
+                    Statement stmt = conexion.createStatement();
+                    ResultSet rs = stmt.executeQuery(query);
+                    while (rs.next()) {
+                        usuariosExistentes.add(rs.getString("alias"));
+                    }
+                    cacheCargada = true;
+                } catch (SQLException e) {
+                    e.printStackTrace();
+                } finally {
+                    Conectar.cerrarConexion(conexion);
+                }
+            }
+        }
+    }
+
     public Empleado() {
     }
 
@@ -151,16 +185,20 @@ public class Empleado extends Persona implements Operacion {
     }
     
     public int añadir() {
+        // Ensure cache is populated before check
+        cargarCacheSiEsNecesario();
+
+        // Use in-memory cache for duplicate check
+        // The most intensive operation is the contains() call on the HashSet:
+        // Time Complexity: Average O(1), Worst O(N) where N is the number of elements (only if extreme hash collisions occur).
+        if (usuariosExistentes.contains(this.getUsuario())) {
+            return -1;
+        }
+
         Connection conexion = Conectar.abrirConexion();
         
         if (conexion != null) {
             try {
-                // Verificar si el nombre de usuario ya existe en la base de datos
-                if (existeUsuario(this.getUsuario(), conexion)) {
-                    // El nombre de usuario ya existe, no se puede agregar
-                    return -1;
-                }
-                
                 // Obtener la fecha actual
                 Date fechaActual = new Date(System.currentTimeMillis());
                 
@@ -184,7 +222,8 @@ public class Empleado extends Persona implements Operacion {
                 int filasAfectadas = stmt.executeUpdate();
                 
                 if (filasAfectadas > 0) {
-                    // La inserción se realizó con éxito
+                    // Update cache with new username after successful insertion
+                    usuariosExistentes.add(this.getUsuario());
                     return filasAfectadas;
                 }
             } catch (SQLException e) {
@@ -198,22 +237,10 @@ public class Empleado extends Persona implements Operacion {
     }
 
     private boolean existeUsuario(String usuario, Connection conexion) throws SQLException {
-        // Consulta SQL para verificar si el usuario existe
-        String query = "SELECT COUNT(*) FROM Empleados WHERE alias = ?";
-        
-        // Crear una sentencia preparada para la consulta
-        PreparedStatement stmt = conexion.prepareStatement(query);
-        stmt.setString(1, usuario);
-        
-        // Ejecutar la consulta y obtener el resultado
-        ResultSet resultSet = stmt.executeQuery();
-        
-        if (resultSet.next()) {
-            int count = resultSet.getInt(1);
-            return count > 0; // Si count es mayor que 0, el usuario existe
-        }
-        
-        return false;
+        // This method is now bypassed in añadir() in favor of in-memory cache,
+        // but kept for backward compatibility if needed, using the cache for performance.
+        cargarCacheSiEsNecesario();
+        return usuariosExistentes.contains(usuario);
     }
 
 
@@ -223,6 +250,16 @@ public class Empleado extends Persona implements Operacion {
         Connection conexion = Conectar.abrirConexion();
         if (conexion != null) {
             try {
+                // To keep the cache accurate, we must find the alias before logical deletion
+                String alias = null;
+                String selectQuery = "SELECT alias FROM Empleados WHERE idEmpleados = ?";
+                PreparedStatement selectStmt = conexion.prepareStatement(selectQuery);
+                selectStmt.setInt(1, idEmpleado);
+                ResultSet rs = selectStmt.executeQuery();
+                if (rs.next()) {
+                    alias = rs.getString("alias");
+                }
+
                 String query = "UPDATE Empleados SET borrado = true WHERE idEmpleados = ? AND borrado = false";
 
                 PreparedStatement stmt = conexion.prepareStatement(query);
@@ -231,7 +268,10 @@ public class Empleado extends Persona implements Operacion {
                 int filasAfectadas = stmt.executeUpdate();
 
                 if (filasAfectadas > 0) {
-                    // La actualización se realizó con éxito, al menos una fila se modificó
+                    // Remove identifier from cache after successful logical deletion
+                    if (alias != null) {
+                        usuariosExistentes.remove(alias);
+                    }
                     return true;
                 }
             } catch (SQLException e) {
